@@ -3,6 +3,7 @@ import mongoose from 'mongoose';
 import ApiError from '../../../errors/ApiError';
 import { paginationHelper } from '../../../helpers/paginationCalculate';
 import { IPaginationOptions } from '../../../interface/IPagination';
+import { Product } from '../product/product.model';
 import { ICreateOrderRequest, IOrder, IOrderFilters } from './order.interface';
 import { Address, Order, OrderItem } from './order.model';
 
@@ -86,7 +87,49 @@ import { Address, Order, OrderItem } from './order.model';
 }; */
 
 
+type StockOperation = 'decrement' | 'increment';
+
+const adjustStockForItems = async (
+   items: Array<{ productId: string; quantity: number }>,
+   session: mongoose.ClientSession,
+   operation: StockOperation
+) => {
+   for (const item of items) {
+      const productId = item?.productId;
+      const quantity = Number(item?.quantity || 0);
+
+      if (!productId || quantity <= 0) {
+         throw new ApiError(StatusCodes.BAD_REQUEST, 'Invalid order item');
+      }
+
+      if (operation === 'decrement') {
+         const updatedProduct = await Product.findOneAndUpdate(
+            { _id: productId, quantity: { $gte: quantity } },
+            { $inc: { quantity: -quantity } },
+            { session, new: true }
+         );
+
+         if (!updatedProduct) {
+            throw new ApiError(
+               StatusCodes.BAD_REQUEST,
+               'Insufficient stock for one or more products'
+            );
+         }
+      } else {
+         await Product.findByIdAndUpdate(
+            productId,
+            { $inc: { quantity: quantity } },
+            { session }
+         );
+      }
+   }
+};
+
 const createOrder = async (payload: ICreateOrderRequest): Promise<IOrder> => {
+   const session = await mongoose.startSession();
+   try {
+      session.startTransaction();
+
       // 1. Create the order first
       const orderData = {
          orderNo: `${Math.floor(Date.now() % 1000000)
@@ -97,7 +140,8 @@ const createOrder = async (payload: ICreateOrderRequest): Promise<IOrder> => {
          total_price: payload.total_price,
       };
 
-      const createdOrder = await Order.create(orderData);
+      const createdOrders = await Order.create([orderData], { session });
+      const createdOrder = createdOrders?.[0];
 
       if (!createdOrder) {
          throw new ApiError(StatusCodes.BAD_REQUEST, 'Failed to create order');
@@ -105,13 +149,18 @@ const createOrder = async (payload: ICreateOrderRequest): Promise<IOrder> => {
 
       const order = createdOrder;
 
-      // 2. Create order items and link them to the order
+      // 2. Decrease product stock immediately after order placement
+      await adjustStockForItems(payload.order_items, session, 'decrement');
+
+      // 3. Create order items and link them to the order
       const orderItemsData = payload.order_items.map(item => ({
          ...item,
          orderId: order._id,
       }));
 
-      const createdOrderItems = await OrderItem.create(orderItemsData);
+      const createdOrderItems = await OrderItem.create(orderItemsData, {
+         session,
+      });
 
       if (!createdOrderItems?.length) {
          throw new ApiError(
@@ -120,13 +169,14 @@ const createOrder = async (payload: ICreateOrderRequest): Promise<IOrder> => {
          );
       }
 
-      // 3. Create address and link it to the order
+      // 4. Create address and link it to the order
       const addressData = {
          ...payload.address,
          orderId: order._id,
       };
 
-      const createdAddress = await Address.create(addressData);
+      const createdAddresses = await Address.create([addressData], { session });
+      const createdAddress = createdAddresses?.[0];
 
       if (!createdAddress) {
          throw new ApiError(
@@ -135,17 +185,25 @@ const createOrder = async (payload: ICreateOrderRequest): Promise<IOrder> => {
          );
       }
 
-      // 4. Update the order with the address and order items references
+      // 5. Update the order with the address and order items references
       order.address = createdAddress._id;
       order.order_items = createdOrderItems.map(item => item._id);
-      await order.save();
+      await order.save({ session });
 
-      // 5. Return the complete order with populated relationships
+      await session.commitTransaction();
+
+      // 6. Return the complete order with populated relationships
       const result = await Order.findById(order._id)
          .populate('address')
          .populate('order_items');
 
       return result as IOrder;
+   } catch (error) {
+      await session.abortTransaction();
+      throw error;
+   } finally {
+      session.endSession();
+   }
 };
 
 // Get all orders with filtering and pagination
@@ -341,16 +399,53 @@ const updateOrderStatus = async (
    id: string,
    status: 'pending' | 'processing' | 'completed' | 'cancelled' | 'returned'
 ): Promise<IOrder | null> => {
-   const order = await Order.findById(id);
+   const session = await mongoose.startSession();
+   try {
+      session.startTransaction();
 
-   if (!order) {
-      throw new ApiError(StatusCodes.NOT_FOUND, 'Order not found');
+      const order = await Order.findById(id).populate('order_items').session(session);
+
+      if (!order) {
+         throw new ApiError(StatusCodes.NOT_FOUND, 'Order not found');
+      }
+
+      const previousStatus = order.status;
+      const isPreviousStockReturned =
+         previousStatus === 'cancelled' || previousStatus === 'returned';
+      const willReturnStock = status === 'cancelled' || status === 'returned';
+
+      if (previousStatus !== status) {
+         // eslint-disable-next-line @typescript-eslint/no-explicit-any
+         const orderItems = (order.order_items as any[]) || [];
+         const stockItems = orderItems.map(item => ({
+            productId: String(item.productId),
+            quantity: Number(item.quantity || 0),
+         }));
+
+         // Active -> Cancelled/Returned: restore stock
+         if (!isPreviousStockReturned && willReturnStock) {
+            await adjustStockForItems(stockItems, session, 'increment');
+         }
+
+         // Cancelled/Returned -> Active: deduct stock again
+         if (isPreviousStockReturned && !willReturnStock) {
+            await adjustStockForItems(stockItems, session, 'decrement');
+         }
+      }
+
+      order.status = status;
+      await order.save({ session });
+
+      await session.commitTransaction();
+
+      const result = await Order.findById(id).populate('address').populate('order_items');
+      return result;
+   } catch (error) {
+      await session.abortTransaction();
+      throw error;
+   } finally {
+      session.endSession();
    }
-
-   order.status = status;
-   const result = await order.save();
-
-   return result;
 };
 
 // Delete order
@@ -360,9 +455,23 @@ const deleteOrder = async (id: string): Promise<IOrder | null> => {
       session.startTransaction();
 
       // Find the order
-      const order = await Order.findById(id);
+      const order = await Order.findById(id).populate('order_items').session(session);
       if (!order) {
          throw new ApiError(StatusCodes.NOT_FOUND, 'Order not found');
+      }
+
+      const isStockReturnedStatus =
+         order.status === 'cancelled' || order.status === 'returned';
+
+      if (!isStockReturnedStatus) {
+         // eslint-disable-next-line @typescript-eslint/no-explicit-any
+         const orderItems = (order.order_items as any[]) || [];
+         const stockItems = orderItems.map(item => ({
+            productId: String(item.productId),
+            quantity: Number(item.quantity || 0),
+         }));
+
+         await adjustStockForItems(stockItems, session, 'increment');
       }
 
       // Delete related order items
@@ -411,7 +520,6 @@ export const OrderServices = {
 };
 
 import cron from 'node-cron';
-import { Product } from '../product/product.model';
 cron.schedule('* * * * *', async () => {
    const orders = await Order.find()
       .limit(2)
