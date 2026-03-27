@@ -16,6 +16,52 @@ import {
    Specification,
 } from './product.model';
 
+const normalizeBundleProductIds = (data: any): mongoose.Types.ObjectId[] => {
+   const rawBundleProducts = data?.bundle_products ?? data?.['bundle_products[]'];
+
+   if (!rawBundleProducts) return [];
+
+   const toArray = (value: unknown): string[] => {
+      if (Array.isArray(value)) {
+         return value
+            .flatMap(item => toArray(item))
+            .map(item => item.trim())
+            .filter(Boolean);
+      }
+
+      if (typeof value !== 'string') return [];
+
+      const trimmed = value.trim();
+      if (!trimmed) return [];
+
+      // Handles values like "['id1','id2']" or '["id1","id2"]'
+      if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+         try {
+            const parsed = JSON.parse(trimmed.replace(/'/g, '"'));
+            return toArray(parsed);
+         } catch {
+            return trimmed
+               .slice(1, -1)
+               .split(',')
+               .map(item => item.replace(/['"]/g, '').trim())
+               .filter(Boolean);
+         }
+      }
+
+      return [trimmed];
+   };
+
+   const sanitizedIds = toArray(rawBundleProducts).filter(
+      id =>
+         id &&
+         id !== 'undefined' &&
+         id !== 'null' &&
+         mongoose.isValidObjectId(id)
+   );
+
+   return sanitizedIds.map(id => new mongoose.Types.ObjectId(id));
+};
+
 /* const createProduct = async (
    data: any,
    thumbnail: Express.Multer.File,
@@ -339,8 +385,9 @@ const createProduct = async (
       }
 
       // STEP 8: HANDLE BUNDLE PRODUCTS
-      if (data.bundle_products) {
-         product.bundle_products = data.bundle_products;
+      const bundleProductIds = normalizeBundleProductIds(data);
+      if (bundleProductIds.length > 0) {
+         product.bundle_products = bundleProductIds as any;
          await product.save();
       }
 
@@ -844,8 +891,14 @@ const updateProduct = async (data: any) => {
    // Update slug if title changed
    if (updateData.title) updateData.slug = generateSlug(updateData.title);
 
-   if (data.bundle_products) {
-      product.bundle_products = data.bundle_products;
+   const bundleProductIds = normalizeBundleProductIds(data);
+   if (bundleProductIds.length > 0) {
+      product.bundle_products = bundleProductIds as any;
+   } else if (
+      data.bundle_products !== undefined ||
+      data['bundle_products[]'] !== undefined
+   ) {
+      product.bundle_products = [] as any;
    }
 
    // Perform a single update operation
