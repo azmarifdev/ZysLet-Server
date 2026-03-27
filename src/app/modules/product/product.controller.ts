@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import { StatusCodes } from 'http-status-codes';
+import mongoose from 'mongoose';
 import config from '../../../config';
 import { paginationFields } from '../../../constant/paginationOptions';
 import ApiError from '../../../errors/ApiError';
@@ -54,6 +55,11 @@ const createProduct = catchAsync(async (req: Request, res: Response) => {
 
 const getProduct = catchAsync(async (req: Request, res: Response) => {
    const { id } = req.params;
+
+   if (!id || id === 'undefined' || id === 'null' || !mongoose.isValidObjectId(id)) {
+      throw new ApiError(StatusCodes.BAD_REQUEST, 'Invalid product id');
+   }
+
    const result = await ProductServices.getProduct(id);
 
    // Track product view event for Facebook Conversion API
