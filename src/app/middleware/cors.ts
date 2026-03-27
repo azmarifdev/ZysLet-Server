@@ -10,6 +10,7 @@ const defaultOrigins = [
    'https://admin.zyslet.com',
    'https://zyslet.com',
    'https://server.zyslet.com',
+   'https://pickone-server.onrender.com',
 ];
 
 const envOrigins = [config.client_url, config.admin_url, config.api_url].filter(
